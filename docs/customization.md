@@ -233,7 +233,9 @@ $ ./kubectl-subcommand-one-object-short.ts -v=77 --token=123  get --watch=true  
 }
 ```
 
-"Class" example in [examples/git-subcommand.ts](examples/git-subcommand.ts)
+For a "Class" example, see [git-subcommand.ts](examples/git-subcommand.ts). The
+options of each level can be written before or after its command (like
+`git -c xx=yyy status` and `git status -c xx=yyy`).
 
 ```typescript
 // → <Tool> [--dry-run] [ [up [--watch] <count>] | [down [--volumes] <force> <timeout>] ]

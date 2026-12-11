@@ -1,8 +1,18 @@
 import { bgGreen, bgRed, bgYellow, bold } from "@std/fmt/colors";
 import { genHelp } from "./help.ts";
-import { convertCommandArg, fillFields, parseArgs } from "./parse_args.ts";
+import {
+  convertCommandArg,
+  fillFields,
+  getArgs,
+  getEnvOptions,
+  mergeOptions,
+  type MultiParseResult,
+  type ParseResult,
+  type ParseSource,
+  parseSources,
+} from "./parse_args.ts";
 import { runCommand } from "./command.ts";
-import { getClinferMetadata } from "./metadata.ts";
+import { getClinferMetadata, type Metadata } from "./metadata.ts";
 import { loadConfig } from "./load_config.ts";
 import type {
   ClinferError,
@@ -55,6 +65,314 @@ export async function clinfer<O extends Obj>(
 }
 
 /**
+ * One command level of the parsed command chain.
+ */
+type ChainLevel = {
+  obj: Obj;
+  metadata: Metadata<Obj>;
+  /**
+   * Raw args of this level (the args after the parent subcommand).
+   */
+  args: string[];
+  /**
+   * Help of this level.
+   */
+  help: string;
+  /**
+   * Parse result of the args segment of this level.
+   */
+  parseResult: MultiParseResult;
+  /**
+   * Command of this level: the subcommand property name for a subcommand level,
+   * or the method name for the leaf level.
+   */
+  command: string;
+  /**
+   * Name of the subcommand property in obj (only for a subcommand level).
+   */
+  subcommandName?: string;
+  /**
+   * true if this level has no command (all positional args go to the method).
+   */
+  noCommand: boolean;
+};
+
+/**
+ * Data needed to build the nested ClinferResult of a command level.
+ */
+type ResultLevel = {
+  obj: Obj;
+  command: string;
+  commandArgs: (string | number)[];
+  help: string;
+  args: string[];
+  subcommandName?: string;
+};
+
+type ParseContext = {
+  /**
+   * Help of the last parsed level, to print if an error occurs.
+   */
+  help: string;
+};
+
+function toResultLevel(level: ChainLevel): ResultLevel {
+  return {
+    obj: level.obj,
+    command: level.subcommandName ?? level.command,
+    commandArgs: level.parseResult.commandArgs,
+    help: level.help,
+    args: level.args,
+    subcommandName: level.subcommandName,
+  };
+}
+
+function buildResultChain(
+  levels: ResultLevel[],
+  config: ClinferRunConfig,
+): ClinferResult<Obj> {
+  let result: ClinferResult<Obj> | undefined;
+  for (let index = levels.length - 1; index >= 0; index--) {
+    const level = levels[index];
+    const isLeaf = index === levels.length - 1;
+    const levelConfig = index === 0 ? config : { ...config, args: level.args };
+    if (isLeaf) {
+      const commandArgs = config?.dontConvertCmdArgs
+        ? level.commandArgs
+        : level.commandArgs.map(convertCommandArg);
+      result = {
+        obj: level.obj,
+        command: level.command,
+        commandArgs,
+        config: levelConfig,
+        help: level.help,
+      };
+    } else {
+      result = {
+        obj: level.obj,
+        command: level.subcommandName ?? level.command,
+        commandArgs: [],
+        config: levelConfig,
+        help: level.help,
+        subcommand: result,
+      };
+    }
+  }
+  return result!;
+}
+
+function buildHelpChain(
+  levels: ChainLevel[],
+  obj: Obj,
+  help: string,
+  args: string[],
+  config: ClinferRunConfig,
+): ClinferResult<Obj> {
+  const resultLevels = levels.map(toResultLevel);
+  resultLevels.push({
+    obj,
+    command: "--help",
+    commandArgs: [],
+    help,
+    args,
+  });
+  return buildResultChain(resultLevels, config);
+}
+
+/**
+ * Build the args passed to a subcommand, keeping the "--" marker of the
+ * current level.
+ *
+ * @std/cli/parse-args removes the "--" marker and appends the following args
+ * to the positional args, so it must be re-inserted to avoid parsing these raw
+ * args as options at the subcommand level.
+ */
+function getSubcommandArgs(
+  args: string[],
+  commandArgs: (string | number)[],
+): string[] {
+  const childArgs = commandArgs.map((arg) => arg.toString());
+  const dashIndex = args.indexOf("--");
+  if (dashIndex === -1) {
+    return childArgs;
+  }
+  const afterDash = args.slice(dashIndex + 1);
+  if (afterDash.length === 0) {
+    return childArgs;
+  }
+  const rawStart = childArgs.length - afterDash.length;
+  if (
+    rawStart >= 0 &&
+    afterDash.every((arg, index) => childArgs[rawStart + index] === arg)
+  ) {
+    return [
+      ...childArgs.slice(0, rawStart),
+      "--",
+      ...afterDash,
+    ];
+  }
+  return childArgs;
+}
+
+/**
+ * A level with no command if only one command exists (like the historical
+ * behavior applied by clinferParse to the root object).
+ */
+function isSingleCommand(metadata: Metadata<Obj>) {
+  return Object.keys(metadata.methods).length + metadata.subcommands.length <=
+    1;
+}
+
+/**
+ * Parse the command chain, re-parsing the args of each level with the merged
+ * metadata of the level and of its parents.
+ *
+ * This allows a parent option to be written after its subcommand:
+ *   tool -c xx=yyy sub
+ *   tool sub -c xx=yyy
+ */
+function parseCommandChain(
+  rootObj: Obj,
+  rootMetadata: Metadata<Obj>,
+  config: ClinferRunConfig,
+  context: ParseContext,
+): ClinferResult<Obj> {
+  const levels: ChainLevel[] = [];
+  let obj = rootObj;
+  let metadata = rootMetadata;
+  let noCommand = !!config.noCommand || !!metadata.noCommand;
+  let args = getArgs(config).map((arg) => arg.toString());
+
+  while (true) {
+    const sources: ParseSource[] = [
+      ...levels.map((level) => ({
+        obj: level.obj,
+        metadata: level.metadata,
+        noCommand: level.noCommand,
+      })),
+      { obj, metadata, noCommand },
+    ];
+    const levelHelp = genHelp(obj, metadata, {
+      ...config,
+      noCommand,
+    });
+    context.help = levelHelp;
+
+    // Parse the args of this level (and of its parents) up to the next command.
+    // The parent options are known here, so they can be parsed even after the
+    // command of a subcommand.
+    const discovery = parseSources(sources, config, {
+      args,
+      stopEarly: true,
+      readEnv: false,
+    });
+
+    if (discovery.help) {
+      return buildHelpChain(levels, obj, levelHelp, args, config);
+    }
+
+    const command = discovery.command ?? metadata.defaultCommand;
+    if (!command) {
+      throw new Error(`no method defined or no "main" method`, {
+        cause: { clinfer: true },
+      });
+    }
+
+    if (metadata.subcommands.includes(command)) {
+      const subCommandName = obj[`\$${command}`] ? `\$${command}` : command;
+      const subcommandObj = typeof obj[subCommandName] === "function"
+        ? new obj[subCommandName]()
+        : obj[subCommandName];
+      subcommandObj._clinfer_parent = obj;
+      levels.push({
+        obj,
+        metadata,
+        args,
+        help: levelHelp,
+        parseResult: discovery,
+        command: subCommandName,
+        subcommandName: subCommandName,
+        noCommand,
+      });
+      obj = subcommandObj;
+      metadata = getClinferMetadata(subcommandObj);
+      noCommand = isSingleCommand(metadata) || !!metadata.noCommand;
+      args = getSubcommandArgs(args, discovery.commandArgs);
+      continue;
+    }
+
+    // Leaf command: parse its args again, this time without stopping at the
+    // first positional argument, so the options can be written after it.
+    const finalParse = parseSources(sources, config, {
+      args,
+      stopEarly: false,
+      readEnv: false,
+    });
+
+    if (finalParse.help) {
+      return buildHelpChain(levels, obj, levelHelp, args, config);
+    }
+
+    const finalCommand = finalParse.command ?? metadata.defaultCommand;
+    if (!finalCommand) {
+      throw new Error(`no method defined or no "main" method`, {
+        cause: { clinfer: true },
+      });
+    }
+    if (
+      !Object.hasOwn(metadata.methods, finalCommand) &&
+      !getMethodNames(obj).includes(finalCommand) // allow exec of private methods
+    ) {
+      throw new Error(`The command "${finalCommand}" doesn't exist`, {
+        cause: { clinfer: true },
+      });
+    }
+
+    levels.push({
+      obj,
+      metadata,
+      args,
+      help: levelHelp,
+      parseResult: finalParse,
+      command: finalCommand,
+      noCommand,
+    });
+    break;
+  }
+
+  // Merge the options of all the parsed segments, then fill each level.
+  const optionsByLevel = levels.map((level) =>
+    getEnvOptions(level.metadata, config)
+  );
+  for (const level of levels) {
+    level.parseResult.options.forEach((options, index) => {
+      if (optionsByLevel[index]) {
+        mergeOptions(optionsByLevel[index], options);
+      }
+    });
+  }
+
+  for (let index = 0; index < levels.length; index++) {
+    const level = levels[index];
+    const options = optionsByLevel[index];
+    const parseResult: ParseResult = {
+      options: options as ParseResult["options"],
+      commandArgs: [],
+    };
+    if (config?.configCli || level.metadata.jsonConfig) {
+      if (Object.keys(options).includes("config")) {
+        loadConfig(parseResult, level.obj);
+      } else {
+        level.obj.config = undefined;
+      }
+    }
+    fillFields(parseResult, level.obj, level.metadata, config);
+  }
+
+  return buildResultChain(levels.map(toResultLevel), config);
+}
+
+/**
  * Return the parsing result of obj and the Deno/Node script arguments
  * @param objOrClass class or object to parse by clinfer (the class will be instantiated)
  * @param config - of clinfer
@@ -75,64 +393,19 @@ export async function clinferParse<O extends Obj & { config?: string }>(
   ) {
     config.noCommand = true;
   }
-  const help = genHelp(obj, metadata, config);
+  const context: ParseContext = {
+    help: genHelp(obj, metadata, config),
+  };
   try {
-    const parseResult = parseArgs(obj, metadata, config);
-
-    if (Object.keys(parseResult.options).includes("help")) {
-      return { obj, command: "--help", commandArgs: [], config, help };
-    } else {
-      if (config?.configCli || metadata.jsonConfig) {
-        if (Object.keys(parseResult.options).includes("config")) {
-          loadConfig(parseResult, obj);
-        } else {
-          obj.config = undefined;
-        }
-      }
-      const command = parseResult.command ?? metadata.defaultCommand;
-      if (!command) {
-        throw new Error(`no method defined or no "main" method`, {
-          cause: { clinfer: true },
-        });
-      }
-      fillFields(parseResult, obj, metadata, config);
-
-      if (metadata.subcommands.includes(command)) {
-        const subCommandName = obj[`\$${command}`] ? `\$${command}` : command;
-        const subcommandObj = typeof obj[subCommandName] === "function"
-          ? new obj[subCommandName]()
-          : obj[subCommandName];
-        subcommandObj._clinfer_parent = obj;
-        const args = parseResult.commandArgs.map((e) => e.toString());
-        const subcommand = await clinferParse(subcommandObj, {
-          ...config,
-          args,
-        });
-        return {
-          obj,
-          command: subCommandName,
-          commandArgs: [],
-          config,
-          help,
-          subcommand,
-        };
-      } else if (
-        !Object.hasOwn(metadata.methods, command) &&
-        !getMethodNames(obj).includes(command) // allow exec of private methods
-      ) {
-        throw new Error(`The command "${command}" doesn't exist`, {
-          cause: { clinfer: true },
-        });
-      }
-      const commandArgs = config?.dontConvertCmdArgs
-        ? parseResult.commandArgs
-        : parseResult.commandArgs.map(convertCommandArg);
-      return { obj, command, commandArgs, config, help };
-    }
+    return parseCommandChain(obj, metadata, config, context) as ClinferResult<
+      O
+    >;
   } catch (e: unknown | ClinferError) {
     if ((e as ClinferError).cause?.clinfer || config?.printHelpOnError) {
       console.error(bgRed(bold("An error occurred ! The help :")));
-      console.error(`${help}\n${bgRed(bold("The error :"))}`);
+      console.error(
+        `${context.help}\n${bgRed(bold("The error :"))}`,
+      );
     }
     throw e;
   }

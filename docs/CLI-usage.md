@@ -30,6 +30,22 @@ alias `l` :
 
 Are equivalent.
 
+## Options and commands order
+
+Options can be written before or after the command they belong to, at every
+subcommand level. For example, these are equivalent:
+
+```shell-session
+$ ./git-subcommand.ts --git-dir=/tmp branch --delete foo
+$ ./git-subcommand.ts branch --delete foo --git-dir=/tmp
+```
+
+Options can also be written after the positional arguments of a command:
+`./git-subcommand.ts branch foo --delete`.
+
+To pass raw args beginning with `-` to a command, put them after `--` :
+`./git-subcommand.ts branch foo -- --raw-arg`.
+
 ## Passing boolean
 
 ```shell-session
